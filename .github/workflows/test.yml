@@ -3,10 +3,12 @@ name: test
 on:
   push:
   pull_request:
+  workflow_dispatch: # run it again from the Actions tab
 
 jobs:
   linux:
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
@@ -19,6 +21,7 @@ jobs:
 
   macos:
     runs-on: macos-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
