@@ -7,6 +7,7 @@ import (
 	"net"
 	"syscall"
 	"testing"
+	"time"
 )
 
 // socketPair is a connected pair of TCP sockets: the fd of one end, and the
@@ -136,5 +137,117 @@ func TestQueueFull(t *testing.T) {
 	}
 	if err := r.Send(fd, []byte("x"), 9); !errors.Is(err, ErrFull) {
 		t.Fatalf("third send on a 2-entry ring: %v, want ErrFull", err)
+	}
+}
+
+// TestRingWrapsAround fills the ring, checks the next Send is refused, and
+// does it again for many rounds, so every slot is reused and the head and
+// tail indexes wrap the ring many times over.
+func TestRingWrapsAround(t *testing.T) {
+	const entries = 8
+	r, err := New(entries)
+	if err != nil {
+		t.Skipf("io_uring unavailable here: %v", err)
+	}
+	defer r.Close()
+	fd, reader := socketPair(t)
+	go func() { _, _ = io.Copy(io.Discard, reader) }()
+
+	for round := range 500 {
+		for i := range entries {
+			if err := r.Send(fd, []byte("x"), uint64(round*entries+i)); err != nil {
+				t.Fatalf("round %d send %d: %v", round, i, err)
+			}
+		}
+		if err := r.Send(fd, []byte("x"), 0); !errors.Is(err, ErrFull) {
+			t.Fatalf("round %d: send on a full ring: %v, want ErrFull", round, err)
+		}
+		got := 0
+		count := func(_ uint64, res int32) {
+			if res != 1 {
+				t.Errorf("round %d: res %d", round, res)
+			}
+			got++
+		}
+		if err := r.Submit(entries, count); err != nil {
+			t.Fatal(err)
+		}
+		r.Reap(count)
+		if got != entries {
+			t.Fatalf("round %d: %d completions, want %d", round, got, entries)
+		}
+	}
+}
+
+// TestTagsComeBackExactly checks a send's 64-bit tag is returned unchanged,
+// including values with the top bit set.
+func TestTagsComeBackExactly(t *testing.T) {
+	r, err := New(4)
+	if err != nil {
+		t.Skipf("io_uring unavailable here: %v", err)
+	}
+	defer r.Close()
+	fd, reader := socketPair(t)
+	go func() { _, _ = io.Copy(io.Discard, reader) }()
+	tags := []uint64{0, 1, 1<<63 | 7, ^uint64(0)}
+	for _, tag := range tags {
+		if err := r.Send(fd, []byte("x"), tag); err != nil {
+			t.Fatal(err)
+		}
+	}
+	seen := map[uint64]bool{}
+	note := func(tag uint64, _ int32) { seen[tag] = true }
+	if err := r.Submit(uint32(len(tags)), note); err != nil {
+		t.Fatal(err)
+	}
+	r.Reap(note)
+	for _, tag := range tags {
+		if !seen[tag] {
+			t.Errorf("tag %#x did not come back", tag)
+		}
+	}
+}
+
+// TestErrorsComeBackAsResults checks failures are reported per send, as a
+// negative errno, without failing the batch: a bad descriptor, and a socket
+// whose peer has gone.
+func TestErrorsComeBackAsResults(t *testing.T) {
+	r, err := New(4)
+	if err != nil {
+		t.Skipf("io_uring unavailable here: %v", err)
+	}
+	defer r.Close()
+	submitOne := func(fd int) int32 {
+		t.Helper()
+		if err := r.Send(fd, []byte("x"), 1); err != nil {
+			t.Fatal(err)
+		}
+		var res int32
+		keep := func(_ uint64, n int32) { res = n }
+		if err := r.Submit(1, keep); err != nil {
+			t.Fatal(err)
+		}
+		r.Reap(keep)
+		return res
+	}
+
+	if res := submitOne(-1); res != -int32(syscall.EBADF) {
+		t.Errorf("send to fd -1: res %d, want -EBADF", res)
+	}
+
+	fd, reader := socketPair(t)
+	if err := reader.(*net.TCPConn).SetLinger(0); err != nil { // close with a reset
+		t.Fatal(err)
+	}
+	reader.Close()
+	var res int32
+	for range 50 { // the reset may take a moment to arrive
+		if res = submitOne(fd); res < 0 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if res != -int32(syscall.EPIPE) && res != -int32(syscall.ECONNRESET) {
+		t.Errorf("send after the peer reset: res %d, want -EPIPE or -ECONNRESET", res)
 	}
 }

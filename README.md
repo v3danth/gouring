@@ -1,162 +1,134 @@
 # gouring
 
-Send to thousands of sockets from one goroutine in Go.
+Send to thousands of sockets with one system call, from Go, using Linux
+io_uring.
 
-A chat server that sends one message to 8,000 people usually runs 8,000
-writer goroutines, each with a channel, a timer and its own write calls.
-With gouring, one goroutine collects every connection's waiting messages
-and sends them all in one pass: with one non-blocking write per socket, or,
-experimentally, in a single io_uring call.
+Queue a send for each socket with `Send`, hand them all to the kernel with
+`Submit`, and read back how each one went with `Reap`. Sends never block: a
+full socket answers at once with `EAGAIN` or a short count, so one slow
+reader never holds up the batch.
 
-It has two packages:
+It is small on purpose: one Go file for Linux and a stub for other systems,
+`golang.org/x/sys` as the only
+dependency, and only socket sends.
 
-- **`gouring`**: a small io_uring wrapper for socket sends. `New`, `Send`,
-  `Submit`, `Reap`, `Close`. No other dependencies beyond
-  `golang.org/x/sys`.
-- **`gouring/wsfanout`**: a shared WebSocket writer for
-  [gorilla/websocket](https://github.com/gorilla/websocket) connections.
-  You keep reading as usual and call `Send` instead of `WriteMessage`.
-  It works on every Unix. Its io_uring mode needs Linux 5.11 or newer.
+It needs **Linux 5.11 or newer**. On other systems `New` returns
+`ErrUnsupported`, and on older kernels `ErrOldKernel`, so your program can
+fall back to plain writes.
 
-## Results
-
-Measured in [Drift](https://github.com/v3danth/free-chat), a chat server,
-on Linux 7.2, with the server held to one core. The load test keeps the
-crowd connected while 100 of them talk, one line every 2.5 s, and every
-line goes to everyone (about 425,000 messages a second at 8,000 people).
-A trial fails when 1% or more of the lines are lost or take over 5 s. Only
-the write path changes between columns.
-
-| People | A writer goroutine each | wsfanout, plain writes | wsfanout, io_uring |
-|---|---|---|---|
-| 8,000 | fails (6.7%) | **passes** (0%) | **passes** (0%) |
-| CPU while holding 8,000 | 70-80% of the core | **35%** | 36% |
-| Memory at 8,000 | 1.2 GB | **295 MB** | 290 MB |
-| 10,000 | fails (3.6%) | **passes** (0.45%) | fails (47.6%) |
-
-What this shows:
-
-- **The gain is the single sender.** It removes a goroutine, a channel and
-  a timer for every connection, which is most of the CPU and memory.
-- **io_uring is not faster here.** A benchmark of 1,000 loopback sockets
-  costs about 1.25 ms per round with a write per socket and about the same
-  with io_uring: on Linux, entering the kernel is cheap, and the kernel's
-  TCP work per send is most of the cost.
-- **io_uring did worse under overload.** At 10,000 people, with the core
-  saturated by people joining, the io_uring mode fell behind and dropped
-  clients where plain writes held. Until that is understood and fixed,
-  plain writes are the default (`Auto`) and io_uring is an experimental
-  option (`Ring`).
-
-## Use the WebSocket writer
-
-```go
-sender, err := wsfanout.New(wsfanout.Options{
-	Separator: []byte("\n"), // join messages that wait together (optional)
-})
-if err != nil {
-	return err // only Mode: wsfanout.Ring can fail (no io_uring here)
-}
-
-upgrader := websocket.Upgrader{EnableCompression: true}
-
-http.HandleFunc("/ws", func(w http.ResponseWriter, r *http.Request) {
-	ws, err := upgrader.Upgrade(w, r, nil)
-	if err != nil {
-		return
-	}
-	conn, err := sender.Attach(ws, wsfanout.OffersDeflate(r))
-	if err != nil {
-		// No file descriptor (TLS in Go): write with gorilla as usual.
-	}
-	go func() {
-		defer conn.Close()
-		for {
-			if _, _, err := ws.ReadMessage(); err != nil {
-				return
-			}
-		}
-	}()
-	conn.Send([]byte(`{"hello":"world"}`)) // never blocks
-})
+```sh
+go get github.com/v3danth/gouring
 ```
 
-What it does for you:
-
-- **Batching.** Messages that arrive within `Window` (40 ms by default)
-  leave together, one send per connection per pass.
-- **Slow clients.** A send never blocks. When a socket is full, the kernel
-  takes what it can, and the rest is sent later from that connection's own
-  buffer. A connection that falls too far behind (`MaxQueue` messages or
-  `MaxPending` bytes) is dropped.
-- **Compression.** Messages of 2 KB or more are compressed when the client
-  agreed to it, the same way gorilla does.
-- **Pings and closing.** It sends pings, answers pings with pongs, and
-  sends a close frame before it closes a socket. All of these go through
-  the sender, so nothing else writes to the socket in the middle of a frame.
-
-Rules:
-
-- Attach right after the upgrade, before anything is written.
-- Never write to the gorilla connection yourself after `Attach`.
-- Do not change a message after passing it to `Send`. You may send the
-  same slice to many connections.
-- TLS must end before Go (in a proxy such as Caddy or nginx). A `tls.Conn`
-  has no file descriptor, so `Attach` returns an error for it.
-
-## Use the ring directly (experimental)
-
-The ring works and is tested, but see the results above before you use it
-for speed.
+## Use it
 
 ```go
-ring, err := gouring.New(4096)
+ring, err := gouring.New(4096) // room for 4,096 sends at a time
 if err != nil {
-	return err // not Linux 5.11+
+	return err // not Linux 5.11+: write the usual way
 }
 defer ring.Close()
 
 for i, fd := range sockets {
 	if err := ring.Send(fd, msg, uint64(i)); err != nil {
-		return err // ErrFull: Submit first
+		return err // ErrFull: Submit first, then queue the rest
 	}
 }
+
 done := func(tag uint64, res int32) {
-	// res is bytes sent, or a negative errno such as -EAGAIN (socket full).
+	// res is the number of bytes sent, or a negative errno:
+	// -EAGAIN when the socket is full, -EPIPE when the peer has gone.
 }
 if err := ring.Submit(uint32(len(sockets)), done); err != nil {
-	// Final: close the ring, and do not reuse the buffers.
+	// Final: close the ring and do not reuse the buffers (see below).
 }
 ring.Reap(done)
 ```
 
-Things to know:
+To get a socket's descriptor from Go's `net` package:
 
-- Sends use `MSG_DONTWAIT`. A full socket answers at once with `-EAGAIN`
-  or a short count, so one slow reader never holds up the batch. Resend the
-  rest yourself, starting where the kernel stopped.
-- Keep each buffer unchanged until its result has been reaped.
-- One goroutine owns a ring.
-- Do not close a socket while a send on it is queued: the descriptor number
-  could be reused by a new connection.
-- Any error from `Submit` is final. The kernel may still hold sends that
+```go
+raw, _ := conn.(*net.TCPConn).SyscallConn()
+var fd int
+raw.Control(func(f uintptr) { fd = int(f) })
+```
+
+## Rules
+
+- **One goroutine owns a ring.** It is not safe for concurrent use.
+- **Keep each buffer unchanged until its result has been reaped.** The
+  kernel reads it after `Send` returns.
+- **Resend what the kernel did not take.** A short count or `-EAGAIN`
+  means the socket was full. Send the rest later, starting where it
+  stopped.
+- **Do not close a socket while a send on it is queued.** The descriptor
+  number could be reused by a new connection.
+- **Any error from `Submit` is final.** The kernel may still hold sends that
   point at your buffers, so close the ring and start a new one.
+
+## How fast it is
+
+`BenchmarkFanout` sends one 200-byte message to each of 1,000 loopback TCP
+sockets, once with a `write` system call per socket and once with one
+io_uring call for all of them (Linux 7.2, arm64, ns per whole fan-out):
+
+| | median of 5 runs |
+|---|---|
+| a `write` per socket | 1.82 ms |
+| one io_uring call | 1.69 ms |
+
+io_uring is a little faster here, not dramatically. On Linux, entering the
+kernel is cheap, and most of the cost of a send is the kernel's own TCP
+work, which is the same either way. Expect more where system calls cost
+more (virtual machines, kernels with heavy security mitigations) and less
+on loopback. Measure it in your own setup:
+
+```sh
+go test -run '^$' -bench Fanout ./...
+```
+
+In a chat server ([Drift](https://github.com/v3danth/free-chat)), most of
+the speed came from writing every socket from one goroutine instead of a
+goroutine per connection, and io_uring and plain writes did about the
+same. Under heavy overload, plain writes held up better. Design first;
+reach for io_uring once that is done and measured.
 
 ## How it was checked
 
-- The code follows liburing, the kernel maintainers' own library, for how
-  it fills, submits and reaps the queues. The struct sizes are checked when
-  it compiles.
-- It was reviewed against the kernel's io_uring and networking source for
-  memory ordering, partial submission, `EAGAIN` and short sends, and
-  descriptor lifetime.
-- Tests run against real sockets: many sockets in one call, a full socket,
-  a full queue, compression read by gorilla's own client, close frames, and
-  a slow client whose messages must arrive whole and in order.
-- Both backends run the same tests.
-- It was written for [Drift](https://github.com/v3danth/free-chat), a chat
-  server, which can switch between it and a writer goroutine per
-  connection (`SEND_MODE`). The numbers above come from Drift.
+- **It follows liburing**, the kernel maintainers' own library, for how it
+  fills, submits and reaps the queues: the submission array is set up once,
+  each submit offers every entry the kernel has not taken (`tail - head`),
+  and the completion head moves only after the results are read.
+- **Its structs match the kernel's.** The sizes of the submission entry,
+  completion entry and setup parameters are checked when it compiles.
+- **It was reviewed against the kernel source** for memory ordering,
+  partial submission (`EBUSY`, `EAGAIN`, `EINTR`), what `MSG_DONTWAIT` does
+  (the request completes at once instead of waiting on a poll), short
+  sends, and how long a descriptor must stay open.
+- **Waits are bounded.** A `Submit` gives up after one second with
+  `ErrTimeout` instead of hanging, which needs the timed waits of Linux
+  5.11; older kernels are refused.
+
+## Tests
+
+Every test uses real TCP sockets on loopback:
+
+| Test | Checks |
+|---|---|
+| `TestSendsReachTheirSockets` | sends to several sockets in one call arrive whole and in order |
+| `TestFullSocketAnswersAtOnce` | a 64 MB send to a socket nobody reads comes back short or `-EAGAIN`, without blocking |
+| `TestQueueFull` | `Send` on a full ring returns `ErrFull` |
+| `TestRingWrapsAround` | 500 rounds of filling and emptying the ring, so every slot and index wraps |
+| `TestTagsComeBackExactly` | 64-bit tags come back unchanged, top bit included |
+| `TestErrorsComeBackAsResults` | a bad descriptor gives `-EBADF`, a reset peer `-EPIPE` or `-ECONNRESET`, per send |
+| `TestNewOutsideLinux` | outside Linux, `New` returns `ErrUnsupported` |
+
+```sh
+go test -race ./...
+```
+
+CI runs them on Ubuntu (with the race detector and the benchmark) and on
+macOS.
 
 ## License
 
