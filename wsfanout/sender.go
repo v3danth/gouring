@@ -2,15 +2,15 @@
 // from one goroutine. It replaces a writer goroutine, a channel and a
 // timer per connection, which at a few thousand listeners are most of a
 // chat server's CPU and memory. Each pass sends every connection's waiting
-// messages, either in one io_uring call (package gouring) or with one
-// non-blocking write per socket (Mode).
+// messages with one non-blocking write per socket, or, experimentally, in
+// one io_uring call (package gouring); see Mode.
 //
 // Reads stay with gorilla/websocket: Attach a connection after the upgrade,
 // keep calling ReadMessage on it as usual, and call Conn.Send instead of
 // WriteMessage. Pings, pongs and close frames go through the sender, so
 // nothing else writes to the socket while a frame is half sent.
 //
-// It works on every Unix; io_uring needs Linux 5.11 or newer.
+// It works on every Unix; the io_uring mode needs Linux 5.11 or newer.
 package wsfanout
 
 import (
@@ -33,8 +33,8 @@ var (
 
 // Options tunes a Sender. The zero value works.
 type Options struct {
-	// Mode picks io_uring or plain writes; the zero value, Auto, uses
-	// io_uring where it works.
+	// Mode picks plain writes or io_uring; the zero value, Auto, is the
+	// recommended one (plain writes today).
 	Mode Mode
 	// Window is the shortest gap between two passes. Messages that arrive
 	// meanwhile leave together, so a busy server costs each connection a
@@ -164,8 +164,8 @@ type result struct {
 	done bool
 }
 
-// New starts a sender. With Mode Ring it fails where io_uring is missing
-// or too old; Auto and Writes work on every Unix.
+// New starts a sender. Auto and Writes work on every Unix; Ring fails
+// where io_uring is missing or too old.
 func New(opts Options) (*Sender, error) {
 	opts.fill()
 	r, err := newBackend(opts.Mode, ringEntries)

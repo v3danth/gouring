@@ -13,15 +13,18 @@ import (
 type Mode int
 
 const (
-	// Auto uses io_uring where it works (Linux 5.11+) and Writes elsewhere.
+	// Auto is the recommended backend, today Writes. It will mean Ring
+	// only once Ring matches Writes under overload (see the README).
 	Auto Mode = iota
-	// Ring hands every send of a pass to the kernel in one io_uring call;
-	// New fails where io_uring is missing.
+	// Ring hands every send of a pass to the kernel in one io_uring call.
+	// Experimental: it ties Writes in steady state, but in a load test at
+	// 10,000 connections on one saturated core it fell behind and dropped
+	// clients where Writes held. New fails where io_uring is missing.
 	Ring
 	// Writes makes one non-blocking write system call per socket. It works
 	// on every Unix. On Linux, sending is mostly the kernel's TCP work, so
-	// it measures close to Ring; most of the gain over a goroutine per
-	// connection is the single sender, which both modes share.
+	// a write per socket costs about the same as io_uring; the gain over a
+	// goroutine per connection is the single sender.
 	Writes
 )
 
@@ -35,18 +38,10 @@ type backend interface {
 }
 
 func newBackend(m Mode, entries uint32) (backend, error) {
-	switch m {
-	case Writes:
-		return &writes{}, nil
-	case Ring:
+	if m == Ring {
 		return gouring.New(entries)
-	default:
-		r, err := gouring.New(entries)
-		if err != nil {
-			return &writes{}, nil //nolint:nilerr // no ring here: plain writes instead
-		}
-		return r, nil
 	}
+	return &writes{}, nil
 }
 
 // writes is the portable backend: each queued send becomes one write.
