@@ -31,8 +31,9 @@ jobs:
       - run: go test -count=1 ./...
 
   # Every kernel cilium/ci-kernels keeps (5.10 to mainline), each booted in
-  # a small VM by vimto. 5.10 checks New refuses it with ErrOldKernel; 5.15
-  # and 6.1 take New's fallbacks for setup flags their kernels lack.
+  # a small VM by vimto. 5.10 and 5.15 take New's last fallback (no
+  # SUBMIT_ALL or NO_SQARRAY), 6.1 the middle one; 5.10 works only because
+  # its long-term releases backport io_uring from 5.15.
   kernel-matrix:
     runs-on: ubuntu-24.04
     outputs:
