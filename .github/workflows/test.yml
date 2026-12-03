@@ -29,3 +29,35 @@ jobs:
           go-version-file: go.mod
       - run: go vet ./...
       - run: go test -count=1 ./...
+
+  # Every kernel cilium/ci-kernels keeps (5.10 to mainline), each booted in
+  # a small VM by vimto. 5.10 checks New refuses it with ErrOldKernel; 5.15
+  # and 6.1 take New's fallbacks for setup flags their kernels lack.
+  kernel-matrix:
+    runs-on: ubuntu-24.04
+    outputs:
+      matrix: ${{ steps.matrix.outputs.matrix }}
+    steps:
+      - id: matrix
+        uses: cilium/ci-kernels/matrix@v7.3
+
+  kernels:
+    name: linux ${{ matrix.version }}
+    needs: kernel-matrix
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.kernel-matrix.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends qemu-system-x86
+      - run: sudo chmod 0666 /dev/kvm
+      - run: CGO_ENABLED=0 go install lmb.io/vimto@latest
+      # GOURING_REQUIRED=1: a kernel where New fails unexpectedly fails the
+      # run instead of skipping every test.
+      - run: vimto -kernel ghcr.io/cilium/ci-kernels:${{ matrix.version }} -- env GOURING_REQUIRED=1 go test -count=1 -v ./...

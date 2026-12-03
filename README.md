@@ -181,14 +181,23 @@ Every test uses real TCP sockets on loopback:
 | `TestEveryFlagSet` | each set of setup flags `New` may fall back to builds a working ring |
 | `TestBlockedMeansUnsupported` | a blocked io_uring (`ENOSYS`, `EPERM`, `EACCES`) gives `ErrUnsupported` |
 | `TestRandomOperations` | 8 runs of 4,000 random `Send`, `SendRegistered`, `SetSocket`, `Submit` and `Reap` calls, checked against a model: when `Send` refuses, every tag back once with the right result, every socket gets exactly its bytes in order |
+| `TestNewOnThisKernel` | `New` gives a ring on 5.11+ and `ErrOldKernel` before; with `GOURING_REQUIRED=1` a blocked io_uring fails instead of skipping |
 | `TestNewOutsideLinux` | outside Linux, `New` returns `ErrUnsupported` |
 
 ```sh
 go test -race ./...
 ```
 
-CI runs them on Ubuntu (with the race detector and the benchmark) and on
-macOS.
+CI runs them on Ubuntu (with the race detector and the benchmark), on
+macOS, and on every kernel [cilium/ci-kernels](https://github.com/cilium/ci-kernels)
+keeps, from 5.10 to mainline, each booted in a small VM by
+[vimto](https://github.com/lmb/vimto). To run them on one kernel yourself
+(Linux with KVM):
+
+```sh
+go install lmb.io/vimto@latest
+vimto -kernel ghcr.io/cilium/ci-kernels:5.15.221 -- env GOURING_REQUIRED=1 go test ./...
+```
 
 ## License
 

@@ -3,8 +3,10 @@ package gouring
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"io"
 	"net"
+	"os"
 	"syscall"
 	"testing"
 	"time"
@@ -365,7 +367,7 @@ func TestPanickingDoneKeepsRingUsable(t *testing.T) {
 // gives a ring of the largest size, not an error.
 func TestNewCapsEntries(t *testing.T) {
 	r, err := New(1 << 20)
-	if errors.Is(err, ErrOldKernel) {
+	if errors.Is(err, ErrOldKernel) || errors.Is(err, ErrUnsupported) {
 		t.Skip(err)
 	}
 	if err != nil {
@@ -505,4 +507,42 @@ func TestBlockedMeansUnsupported(t *testing.T) {
 	if err := setupError(syscall.ENOMEM); errors.Is(err, ErrUnsupported) {
 		t.Errorf("ENOMEM: got %v, want not ErrUnsupported", err)
 	}
+}
+
+// TestNewOnThisKernel checks New gives what this kernel should: a ring on
+// 5.11 and newer, ErrOldKernel before. Elsewhere a failing New only skips
+// tests, so without this a kernel that broke New would pass. ErrUnsupported
+// (io_uring blocked, as in a default Docker container) is allowed unless
+// GOURING_REQUIRED=1, which CI sets.
+func TestNewOnThisKernel(t *testing.T) {
+	var u syscall.Utsname
+	if err := syscall.Uname(&u); err != nil {
+		t.Fatal(err)
+	}
+	var release []byte
+	for _, c := range u.Release {
+		if c == 0 {
+			break
+		}
+		release = append(release, byte(c))
+	}
+	var major, minor int
+	if _, err := fmt.Sscanf(string(release), "%d.%d", &major, &minor); err != nil {
+		t.Fatalf("kernel release %q: %v", release, err)
+	}
+	r, err := New(8)
+	if err == nil {
+		defer func() { _ = r.Close() }()
+	}
+	if errors.Is(err, ErrUnsupported) && os.Getenv("GOURING_REQUIRED") != "1" {
+		t.Skipf("io_uring blocked here: %v", err)
+	}
+	old := major < 5 || major == 5 && minor < 11
+	switch {
+	case old && !errors.Is(err, ErrOldKernel):
+		t.Fatalf("Linux %s: New = %v, want ErrOldKernel", release, err)
+	case !old && err != nil:
+		t.Fatalf("Linux %s: New = %v, want a ring", release, err)
+	}
+	t.Logf("Linux %s: New = %v", release, err)
 }
