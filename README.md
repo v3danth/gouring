@@ -8,13 +8,15 @@ Queue a send for each socket with `Send`, hand them all to the kernel with
 full socket answers at once with `EAGAIN` or a short count, so one slow
 reader never holds up the batch.
 
-It is small on purpose: one Go file for Linux and a stub for other systems,
+It is small on purpose: one Go file for Linux, a stub for other systems,
 `golang.org/x/sys` as the only
 dependency, and only socket sends.
 
-It needs **Linux 5.11 or newer**. On other systems `New` returns
-`ErrUnsupported`, and on older kernels `ErrOldKernel`, so your program can
-fall back to plain writes.
+It needs **Linux 5.11 or newer**. On other systems, and where io_uring is
+blocked (Docker's default seccomp profile, the `kernel.io_uring_disabled`
+sysctl, sandboxes such as gVisor), `New` returns `ErrUnsupported`; on older
+kernels it returns `ErrOldKernel`. Either way your program can fall back to
+plain writes.
 
 ```sh
 go get github.com/v3danth/gouring
@@ -25,7 +27,7 @@ go get github.com/v3danth/gouring
 ```go
 ring, err := gouring.New(4096) // room for 4,096 sends at a time
 if err != nil {
-	return err // not Linux 5.11+: write the usual way
+	return err // ErrUnsupported or ErrOldKernel: write the usual way
 }
 defer ring.Close()
 
@@ -53,16 +55,42 @@ var fd int
 raw.Control(func(f uintptr) { fd = int(f) })
 ```
 
+### Registered sockets
+
+The ring can hold sockets itself. Register a number of places once, put a
+socket in a place, and send by place instead of by descriptor:
+
+```go
+ring.RegisterSockets(4096)         // once; at most the open-file limit
+ring.SetSocket(uint32(i), fd)      // when a connection arrives
+ring.SendRegistered(uint32(i), msg, tag)
+ring.SetSocket(uint32(i), -1)      // when it goes, before reusing place i
+```
+
+Call `SetSocket` only with nothing queued: the kernel finds a place's
+socket when a send is submitted, not when it is queued, so `SetSocket`
+returns `ErrQueued` rather than redirect queued sends. Submit first.
+
+The ring keeps its own reference to each placed socket, so a send can never
+reach a new connection that reused a closed descriptor's number. The kernel
+also skips looking the descriptor up on each send, though on loopback that
+did not measurably change the speed.
+
 ## Rules
 
 - **One goroutine owns a ring.** It is not safe for concurrent use.
+- **Tags are yours.** They come back unchanged and need not be unique.
+- **Reap to make room.** `Send` returns `ErrFull` when the submission queue
+  is full, or when as many sends as the completion queue holds (twice the
+  ring size) are still unreaped.
 - **Keep each buffer unchanged until its result has been reaped.** The
   kernel reads it after `Send` returns.
 - **Resend what the kernel did not take.** A short count or `-EAGAIN`
   means the socket was full. Send the rest later, starting where it
   stopped.
 - **Do not close a socket while a send on it is queued.** The descriptor
-  number could be reused by a new connection.
+  number could be reused by a new connection. Registered sockets lift this
+  rule; empty a socket's place with `SetSocket(i, -1)` to let it close.
 - **Any error from `Submit` is final.** The kernel may still hold sends that
   point at your buffers, so close the ring and start a new one.
 
@@ -76,6 +104,10 @@ io_uring call for all of them (Linux 7.2, arm64, ns per whole fan-out):
 |---|---|
 | a `write` per socket | 1.82 ms |
 | one io_uring call | 1.69 ms |
+
+(These were measured before the changes taken from liburing and other Go
+libraries; in later side-by-side runs the ring was about 6 to 8% faster
+than before.)
 
 io_uring is a little faster here, not dramatically. On Linux, entering the
 kernel is cheap, and most of the cost of a send is the kernel's own TCP
@@ -105,6 +137,25 @@ reach for io_uring once that is done and measured.
   partial submission (`EBUSY`, `EAGAIN`, `EINTR`), what `MSG_DONTWAIT` does
   (the request completes at once instead of waiting on a poll), short
   sends, and how long a descriptor must stay open.
+- **It takes liburing's defaults where they apply:** `NO_SQARRAY` on 6.6+
+  (the kernel reads entries in order, with no index array to follow), a
+  plain submit with no wait arguments when nothing needs waiting for
+  (`io_uring_submit`), and empty places registered as `-1`
+  (`io_uring_register_files_sparse`). Each set of setup flags it may fall
+  back to is tested on the CI kernel.
+- **It was compared with other Go libraries**
+  ([giouring](https://github.com/pawelgaczynski/giouring),
+  [iouring-go](https://github.com/iceber/iouring-go),
+  [go-uring](https://github.com/godzie44/go-uring),
+  [uring](https://github.com/dshulyak/uring),
+  [gain](https://github.com/pawelgaczynski/gain)), and took from them:
+  setup flags tried newest first with a fallback (`CLAMP`, and
+  `SUBMIT_ALL` on 5.18+), wait arguments kept in heap memory the kernel
+  can read safely, and in-flight sends tracked by the ring's own id rather
+  than the caller's tag. Thread-bound flags (`SINGLE_ISSUER`,
+  `DEFER_TASKRUN`, `COOP_TASKRUN`, registered ring descriptors) are left
+  out because Go moves goroutines between threads; libraries that use them
+  lock a goroutine to its thread, which this package does not ask of you.
 - **Waits are bounded.** A `Submit` gives up after one second with
   `ErrTimeout` instead of hanging, which needs the timed waits of Linux
   5.11; older kernels are refused.
@@ -121,6 +172,15 @@ Every test uses real TCP sockets on loopback:
 | `TestRingWrapsAround` | 500 rounds of filling and emptying the ring, so every slot and index wraps |
 | `TestTagsComeBackExactly` | 64-bit tags come back unchanged, top bit included |
 | `TestErrorsComeBackAsResults` | a bad descriptor gives `-EBADF`, a reset peer `-EPIPE` or `-ECONNRESET`, per send |
+| `TestSharedTags` | two sends with one tag both arrive and both release their buffers |
+| `TestUnreapedSendsLimit` | `Send` returns `ErrFull` while the completion queue's worth of sends is unreaped |
+| `TestPanickingDoneKeepsRingUsable` | a panicking callback loses only its own completion |
+| `TestNewCapsEntries` | asking for too many entries gives the largest ring, not an error |
+| `TestCloseTwice` | a second `Close` is harmless |
+| `TestRegisteredSockets` | sends by place arrive, an empty place gives `-EBADF`, a closed descriptor's socket still works while placed |
+| `TestEveryFlagSet` | each set of setup flags `New` may fall back to builds a working ring |
+| `TestBlockedMeansUnsupported` | a blocked io_uring (`ENOSYS`, `EPERM`, `EACCES`) gives `ErrUnsupported` |
+| `TestRandomOperations` | 8 runs of 4,000 random `Send`, `SendRegistered`, `SetSocket`, `Submit` and `Reap` calls, checked against a model: when `Send` refuses, every tag back once with the right result, every socket gets exactly its bytes in order |
 | `TestNewOutsideLinux` | outside Linux, `New` returns `ErrUnsupported` |
 
 ```sh
