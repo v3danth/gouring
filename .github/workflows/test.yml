@@ -59,5 +59,8 @@ jobs:
       - run: sudo chmod 0666 /dev/kvm
       - run: CGO_ENABLED=0 go install lmb.io/vimto@latest
       # GOURING_REQUIRED=1: a kernel where New fails unexpectedly fails the
-      # run instead of skipping every test.
-      - run: vimto -kernel ghcr.io/cilium/ci-kernels:${{ matrix.version }} -- env GOURING_REQUIRED=1 go test -count=1 -v ./...
+      # run instead of skipping every test. vimto copies the environment
+      # into the VM, and takes only the go test command after "--".
+      - run: vimto -kernel ghcr.io/cilium/ci-kernels:${{ matrix.version }} -- go test -count=1 -v ./...
+        env:
+          GOURING_REQUIRED: "1"
