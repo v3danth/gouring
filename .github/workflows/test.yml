@@ -19,16 +19,28 @@ jobs:
       - run: go test -race -count=1 -v ./...
       - run: go test -run '^$' -bench . -benchtime 200x ./...
 
-  macos:
-    runs-on: macos-latest
+  # The stub other systems get, checked from Linux: vet it and compile its
+  # tests for each. A macOS runner used to run them too, but often sat
+  # queued until the job's time limit. Compiling is not running: the stub's
+  # one test (New returns ErrUnsupported) runs only with go test on a
+  # non-Linux machine.
+  other-systems:
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
+    strategy:
+      matrix:
+        goos: [darwin, windows, freebsd]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
       - run: go vet ./...
-      - run: go test -count=1 ./...
+        env:
+          GOOS: ${{ matrix.goos }}
+      - run: go test -c -o /dev/null .
+        env:
+          GOOS: ${{ matrix.goos }}
 
   # Every kernel cilium/ci-kernels keeps (5.10 to mainline), each booted in
   # a small VM by vimto. 5.10 and 5.15 take New's last fallback (no

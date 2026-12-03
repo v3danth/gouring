@@ -188,8 +188,8 @@ Every test uses real TCP sockets on loopback:
 go test -race ./...
 ```
 
-CI runs them on Ubuntu (with the race detector and the benchmark), on
-macOS, and on every kernel [cilium/ci-kernels](https://github.com/cilium/ci-kernels)
+CI runs them on Ubuntu (with the race detector and the benchmark), vets
+and compiles them for macOS, Windows and FreeBSD, and runs them on every kernel [cilium/ci-kernels](https://github.com/cilium/ci-kernels)
 keeps, from 5.10 to mainline, each booted in a small VM by
 [vimto](https://github.com/lmb/vimto). To run them on one kernel yourself
 (Linux with KVM):
