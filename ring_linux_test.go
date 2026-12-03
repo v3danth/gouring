@@ -537,10 +537,14 @@ func TestNewOnThisKernel(t *testing.T) {
 	if errors.Is(err, ErrUnsupported) && os.Getenv("GOURING_REQUIRED") != "1" {
 		t.Skipf("io_uring blocked here: %v", err)
 	}
+	// New asks the kernel for timed waits (IORING_FEAT_EXT_ARG), not for a
+	// version: a long-term kernel may have the feature backported, as the
+	// 5.10 kernel in CI does. Before 5.11 either answer is right; from
+	// 5.11 on there must be a ring.
 	old := major < 5 || major == 5 && minor < 11
 	switch {
-	case old && !errors.Is(err, ErrOldKernel):
-		t.Fatalf("Linux %s: New = %v, want ErrOldKernel", release, err)
+	case old && err != nil && !errors.Is(err, ErrOldKernel):
+		t.Fatalf("Linux %s: New = %v, want a ring or ErrOldKernel", release, err)
 	case !old && err != nil:
 		t.Fatalf("Linux %s: New = %v, want a ring", release, err)
 	}
